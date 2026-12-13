@@ -321,17 +321,17 @@ class MainWindow(QMainWindow):
     def build_setup(self):
         page = QWidget()
         outer = QHBoxLayout(page)
-        outer.setContentsMargins(40, 34, 40, 30)
+        outer.setContentsMargins(30, 22, 30, 22)
         outer.addStretch(1)
         column = QWidget()
         column.setMaximumWidth(820)
-        outer.addWidget(column, 8)
+        outer.addWidget(column, 15)
         outer.addStretch(1)
         layout = QVBoxLayout(column)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(10)
+        layout.setSpacing(7)
         layout.addWidget(label('Новая песня', 'heading'))
-        layout.addWidget(label('Загрузи трек — приложение отделит вокал от минуса, расставит ноты и текст по таймлайну.', 'muted'))
+        layout.addWidget(label('Выбери трек и добавь слова. Ноты и время строк определятся автоматически.', 'muted'))
         layout.addSpacing(10)
         self.drop = DropZone()
         self.drop.clicked.connect(self.choose_source)
@@ -395,6 +395,8 @@ class MainWindow(QMainWindow):
         top.addLayout(titles, 1)
         self.pitch_label = label('Твоя нота  —', 'chip', False)
         self.feedback = label('Включи микрофон', 'feedback', False)
+        self.feedback.setMinimumWidth(176)
+        self.feedback.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.score_label = label('Попадание  —', 'chip', False)
         for item in (self.pitch_label, self.feedback, self.score_label):
             top.addWidget(item, 0, Qt.AlignmentFlag.AlignVCenter)
@@ -434,6 +436,26 @@ class MainWindow(QMainWindow):
         self.duration_label = label('0:00', 'muted', False)
         self.duration_label.setMinimumWidth(38)
         transport.addWidget(self.duration_label)
+        practice = QHBoxLayout()
+        self.loop_start = self.loop_end = None
+        self.loop_button = button('Начало A', self.mark_loop)
+        self.loop_button.setToolTip('Отметь начало и конец фразы во время прослушивания или после перемотки')
+        self.loop_info = label('Повтор фразы', 'muted', False)
+        practice.addWidget(self.loop_button)
+        practice.addWidget(self.loop_info)
+        practice.addStretch()
+        self.target_label = label('Цель  —', 'panelTitle', False)
+        self.target_label.setStyleSheet('color: #c9bcff')
+        practice.addWidget(self.target_label)
+        practice.addStretch()
+        self.zoom = QComboBox()
+        self.zoom.addItems(['3 с', '6 с', '9 с'])
+        self.zoom.setCurrentIndex(1)
+        self.zoom.setToolTip('Видимый отрезок мелодии. Для быстрых нот выбери 3 секунды')
+        self.zoom.currentIndexChanged.connect(self.change_zoom)
+        practice.addWidget(self.zoom)
+        practice.addWidget(button('Обновить ноты', lambda: self.start_job(self.folder, 'reanalyze')))
+        controls.addLayout(practice)
         self.volume_sliders = {}
         for title, key, initial, tip in [('Минус', 'backing_volume', 80, 'Громкость музыки'),
                                          ('Голос', 'guide_volume', 25, 'Громкость оригинального вокала-подсказки')]:
@@ -456,16 +478,20 @@ class MainWindow(QMainWindow):
         self.mic_button.setCheckable(True)
         options.addWidget(self.mic_button)
         self.mic_devices = QComboBox()
-        self.mic_devices.setFixedWidth(220)
+        self.mic_devices.setMinimumWidth(140)
+        self.mic_devices.setMaximumWidth(250)
+        self.mic_devices.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.mic_devices.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.mic_devices.addItem('Системный микрофон', None)
+        self.mic_devices.addItem('Системный', None)
         try:
             for i, device in enumerate(sd.query_devices()):
                 if device['max_input_channels']:
                     self.mic_devices.addItem(device['name'], i)
         except sd.PortAudioError:
             pass
-        options.addWidget(self.mic_devices)
+        self.mic_devices.currentTextChanged.connect(self.mic_devices.setToolTip)
+        self.mic_devices.setToolTip('Системный микрофон')
+        options.addWidget(self.mic_devices, 1)
         self.meter = LevelMeter()
         options.addWidget(self.meter)
         options.addSpacing(8)
@@ -475,8 +501,7 @@ class MainWindow(QMainWindow):
         self.octaves.setChecked(self.settings.value('octaves', True, type=bool))
         self.octaves.toggled.connect(self.option_changed)
         options.addWidget(self.octaves)
-        options.addStretch(1)
-        options.addWidget(label('Лучше петь в наушниках', 'small', False))
+        self.mic_button.setToolTip('Используй наушники, чтобы микрофон не улавливал минус')
         options.addSpacing(10)
         options.addWidget(label('Задержка', 'muted', False))
         self.delay = QSpinBox()
@@ -597,6 +622,8 @@ class MainWindow(QMainWindow):
 
     def new_song(self):
         self.audio.pause()
+        if self.audio.input is not None:
+            self.toggle_mic()
         self.songs.clearSelection()
         self.pages.setCurrentIndex(SETUP)
 
@@ -676,6 +703,7 @@ class MainWindow(QMainWindow):
         if self.process:
             return
         self.audio.pause()
+        self.updating_notes = mode == "reanalyze"
         self.job_folder = folder
         self.log_tail = ''
         self.polled = ''
@@ -744,9 +772,13 @@ class MainWindow(QMainWindow):
         process.kill()
         process.waitForFinished(3000)
         process.deleteLater()
-        shutil.rmtree(self.job_folder, ignore_errors=True)
+        if self.updating_notes:
+            for name in ('progress.txt', 'reference.tmp'):
+                (self.job_folder / name).unlink(missing_ok=True)
+        else:
+            shutil.rmtree(self.job_folder, ignore_errors=True)
         self.finish_job_ui()
-        self.pages.setCurrentIndex(SETUP)
+        self.pages.setCurrentIndex(STUDIO if self.updating_notes else SETUP)
 
     def finish_job_ui(self):
         for item in (self.new_button, self.demo_button, self.songs):
@@ -761,6 +793,13 @@ class MainWindow(QMainWindow):
         self.process.deleteLater()
         self.process = None
         self.finish_job_ui()
+        if self.updating_notes:
+            self.pages.setCurrentIndex(STUDIO)
+            if code == 0:
+                self.open_project(self.job_folder)
+            else:
+                self.report_error('Не удалось обновить ноты. ' + self.log_tail[-500:])
+            return
         if code == 0:
             self.source = None
             self.drop.set_file('')
@@ -790,9 +829,12 @@ class MainWindow(QMainWindow):
         except (OSError, ValueError, KeyError) as error:
             self.report_error(error)
             return
+        self.clear_loop()
         self.folder, self.project = folder, project
         self.timeline.set_reference(reference)
         self.notes, self.starts = self.timeline.notes, self.timeline.starts
+        self.song_title.setMinimumWidth(1)
+        self.song_title.setToolTip(project['title'])
         self.song_title.setText(project['title'])
         engine = {'mdx-net-kim-vocal-2': 'разделено нейросетью', 'repetition-centre-v1': 'быстрое разделение'}
         parts = [clock(self.audio.duration), f'{len(self.notes)} нот']
@@ -856,10 +898,37 @@ class MainWindow(QMainWindow):
         if self.pages.currentIndex() == STUDIO and self.project:
             self.seek_to(self.audio.seconds + seconds)
 
+    def change_zoom(self, index):
+        self.timeline.WINDOW = (3., 6., 9.)[index]
+        self.timeline.update()
+
+    def clear_loop(self):
+        self.loop_start = self.loop_end = None
+        self.loop_button.setText('Начало A')
+        self.loop_info.setText('Повтор фразы')
+
+    def mark_loop(self):
+        position = self.audio.seconds
+        if self.loop_end is not None:
+            self.clear_loop()
+        elif self.loop_start is None:
+            self.loop_start = position
+            self.loop_button.setText('Конец B')
+            self.loop_info.setText(f'A  {position:.1f} с  ·  выбери конец')
+        elif position < self.loop_start + .4:
+            self.clear_loop()
+        else:
+            self.loop_end = position
+            self.loop_button.setText('Снять повтор')
+            self.loop_info.setText(f'{self.loop_start:.1f} — {position:.1f} с')
+            self.seek_to(self.loop_start)
+
     def restart(self):
         self.seek_to(0)
 
     def seek_to(self, seconds):
+        if self.loop_end is not None and not self.loop_start <= seconds < self.loop_end:
+            self.clear_loop()
         self.audio.seek(seconds)
         self.reset_score()
 
@@ -966,7 +1035,15 @@ class MainWindow(QMainWindow):
         if self.pages.currentIndex() != STUDIO or not self.project:
             return
         position = self.audio.seconds
+        if self.loop_end is not None and position >= self.loop_end:
+            self.seek_to(self.loop_start)
+            if not self.audio.playing:
+                self.toggle_play()
+            position = self.audio.seconds
         self.timeline.position = position
+        current = note_at(self.notes, self.starts, position)
+        target_name = note_name(self.notes[current]['midi']) if current is not None else '—'
+        self.target_label.setText(f'Цель  {target_name}')
         if not self.seeking:
             self.seek.setValue(int(position * 1000))
         self.time_label.setText(clock(position))
@@ -1008,6 +1085,14 @@ class MainWindow(QMainWindow):
             self.timeline.history.append((stamp, shown, good))
             if len(self.timeline.history) > 900:
                 del self.timeline.history[:300]
+        tone = 'hit' if good else 'miss' if good is False else 'idle'
+        if self.feedback.property('tone') != tone:
+            self.feedback.setProperty('tone', tone)
+            self.feedback.setStyleSheet({
+                'hit': 'color:#56efbd; background:#15332d; border-color:#245046',
+                'miss': 'color:#ffc479; background:#392815; border-color:#664322',
+                'idle': 'color:#c8c9dc; background:#1b1e2b; border-color:#2a2f42',
+            }[tone])
         self.timeline.live, self.timeline.live_good = shown, good
         self.timeline.update()
 

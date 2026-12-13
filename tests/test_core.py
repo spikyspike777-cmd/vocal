@@ -109,3 +109,47 @@ def test_tapping_a_line_improves_the_following_guesses():
     realign_following(lines, 0, _phrases(), 16)
     assert lines[1]['auto'] and 5.9 < lines[1]['time'] < 15
     assert lines[2] == {'text': 'ла ла ла ла', 'time': 15.}
+
+
+def test_repeated_syllables_and_vibrato():
+    sr = 16000
+    t = np.arange(sr * 2) / sr
+    phase = 2 * np.pi * np.cumsum(220 * 2 ** (.47 * np.sin(2*np.pi*5*t) / 12)) / sr
+    voice = .2 * np.sin(phase)
+    assert len(extract_reference(voice, sr)['notes']) == 1
+    for level in (0, .12):
+        repeated = voice.copy()
+        repeated[(t >= .97) & (t < 1.03)] *= level
+        notes = extract_reference(repeated, sr)['notes']
+        assert len(notes) == 2
+        assert notes[0]['end'] <= notes[1]['start'] == pytest.approx(1, abs=.08)
+
+
+def test_connected_octave_and_short_pitch_slip():
+    from vocalstudio.core import _clean_track
+    pitch = np.repeat([60., 72., 60., 72., 73.], [12, 3, 10, 20, 10])
+    notes = segment_notes(np.arange(len(pitch)) * .02, _clean_track(pitch), .02)
+    assert [n['midi'] for n in notes] == [60, 72, 73]
+
+
+def test_quiet_voice_and_strong_second_harmonic():
+    t = np.arange(1024) / 16000
+    for gain in (.009, .2):
+        voice = gain * (.22 * np.sin(2*np.pi*220*t) + np.sin(2*np.pi*440*t))
+        assert detect_pitch(voice, 16000)[0] == pytest.approx(57, abs=.1)
+
+
+@pytest.mark.parametrize('rate', [4, 5, 6])
+def test_wide_vibrato_is_one_note(rate):
+    t = np.arange(32000) / 16000
+    hz = 220 * 2 ** (.7 * np.sin(2*np.pi*rate*t) / 12)
+    voice = .2 * np.sin(2*np.pi*np.cumsum(hz)/16000)
+    notes = extract_reference(voice, 16000)['notes']
+    assert len(notes) == 1
+    assert notes[0]['midi'] == pytest.approx(57, abs=.15)
+
+
+def test_quick_semitone_steps():
+    pitch = np.repeat([60., 61., 60., 61.], 6)
+    notes = segment_notes(np.arange(len(pitch)) * .02, pitch, .02)
+    assert [n['midi'] for n in notes] == [60, 61, 60, 61]

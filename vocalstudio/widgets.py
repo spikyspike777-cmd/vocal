@@ -169,7 +169,7 @@ class DropZone(QWidget):
         self.file_name = ''
         self.hover = False
         self.setAcceptDrops(True)
-        self.setMinimumHeight(132)
+        self.setMinimumHeight(112)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
     def set_file(self, name: str):
@@ -368,7 +368,9 @@ class PitchTimeline(QWidget):
             if note['end'] < start:
                 continue
             left, right = x(note['start']), x(note['end'])
-            rect = QRectF(left, y(note['midi']) - bar / 2, max(bar, right - left), bar)
+            inset = min(1.5, (right - left) * .18)
+            left, right = left + inset, right - inset
+            rect = QRectF(left, y(note['midi']) - bar / 2, right - left, bar)
             active = note['start'] <= self.position < note['end']
             past = note['end'] <= self.position
             if active:
@@ -383,11 +385,17 @@ class PitchTimeline(QWidget):
                 gradient.setColorAt(1, QColor('#c58bff' if active else '#a184ff'))
             p.setBrush(gradient)
             p.drawRoundedRect(rect, bar / 2, bar / 2)
+            if rect.width() >= 40 and bar >= 11:
+                p.save()
+                p.setPen(QColor('#18152f' if not past else '#c1bbdd'))
+                p.setFont(font(10, QFont.Weight.Bold))
+                p.drawText(rect, Qt.AlignmentFlag.AlignCenter, note_name(note['midi']))
+                p.restore()
             for a, b in self.hits.get(index, ()):
-                hl, hr = max(left, x(a)), min(max(right, left + bar), x(b))
+                hl, hr = max(left, x(a)), min(right, x(b))
                 if hr - hl < 1:
                     continue
-                hit = QRectF(hl, rect.top(), max(hr - hl, bar * .6), bar)
+                hit = QRectF(hl, rect.top(), hr - hl, bar)
                 p.setBrush(colour(GOOD, .22))
                 p.drawRoundedRect(hit.adjusted(-3, -3, 3, 3), bar / 2 + 3, bar / 2 + 3)
                 p.setBrush(QColor(GOOD))

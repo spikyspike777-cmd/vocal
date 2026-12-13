@@ -77,7 +77,9 @@ def demo(folder: Path):
 
 def prepare(folder: Path, mode: str, vocal: str | None = None, backing: str | None = None,
             engine: str = 'dsp', models: Path | None = None):
-    if mode == 'demo':
+    if mode == 'reanalyze':
+        progress('Обновляем ноты по сохранённому вокалу…')
+    elif mode == 'demo':
         progress('Создаём учебную распевку…')
         demo(folder)
     elif mode == 'import':
@@ -120,6 +122,8 @@ def prepare(folder: Path, mode: str, vocal: str | None = None, backing: str | No
     audio, sr = sf.read(folder / 'vocals.wav', dtype='float32')
     reference = extract_reference(audio, sr)
     atomic_json(folder / 'reference.json', reference)
+    if mode == 'reanalyze':
+        return  # Keep all lyric timings, including manual corrections.
     project = json.loads((folder / 'project.json').read_text(encoding='utf-8'))
     duration = len(audio) / sr
     project.update(state='ready', duration=duration,
@@ -135,7 +139,7 @@ def main(argv=None):
             stream.reconfigure(encoding='utf-8', errors='replace')
     parser = argparse.ArgumentParser()
     parser.add_argument('folder', type=Path)
-    parser.add_argument('--mode', choices=['separate', 'import', 'demo'], default='separate')
+    parser.add_argument('--mode', choices=['separate', 'import', 'demo', 'reanalyze'], default='separate')
     parser.add_argument('--vocal')
     parser.add_argument('--backing')
     parser.add_argument('--engine', choices=['neural', 'dsp'], default='dsp')

@@ -66,9 +66,11 @@ def cents_error(actual: float, target: float, octave_flexible: bool = False) -> 
 def detect_pitch(samples: np.ndarray, sample_rate: int, floor=65., ceiling=1000.) -> tuple[float | None, float]:
     """YIN difference function using FFT, returning fractional MIDI and confidence."""
     x = np.asarray(samples, dtype=np.float64)
-    if len(x) < sample_rate / floor * 2 or np.sqrt(np.mean(x * x)) < .008:
+    if len(x) < sample_rate / floor * 2:
         return None, 0.
     x = x - np.mean(x)
+    if np.sqrt(np.mean(x * x)) < .003:
+        return None, 0.
     n = len(x)
     low = max(2, int(sample_rate / ceiling))
     high = min(n // 2, int(sample_rate / floor))
@@ -85,6 +87,11 @@ def detect_pitch(samples: np.ndarray, sample_rate: int, floor=65., ceiling=1000.
     lag = low + int(candidates[0])
     while lag + 1 < high and normalized[lag + 1] < normalized[lag]:
         lag += 1
+    # A dominant second harmonic can make the half-period pass YIN first.
+    if 2 * lag < high and normalized[lag] > .025:
+        double = 2 * lag + int(np.argmin(normalized[2 * lag - 1:2 * lag + 2])) - 1
+        if normalized[double] < .25 * normalized[lag]:
+            lag = double
     confidence = float(1 - normalized[lag])
     offset = 0.
     if 0 < lag < high:
@@ -102,10 +109,14 @@ def _clean_track(pitch: np.ndarray) -> np.ndarray:
     voiced = np.isfinite(track)
     # Octave slips: a short run that sits ~12 semitones away from both neighbours.
     for i in range(1, len(track) - 1):
-        if voiced[i] and voiced[i - 1]:
-            jump = track[i] - track[i - 1]
-            if abs(abs(jump) - 12) < 1.2:
-                track[i] -= 12 * np.sign(jump)
+        jump = pitch[i] - pitch[i - 1]
+        if abs(abs(jump) - 12) < 1.2:
+            for j in range(i + 1, min(i + 4, len(track))):
+                if abs(pitch[j] - pitch[i - 1]) < .6:
+                    track[i:j] -= 12 * np.sign(jump)
+                    break
+                if not abs(pitch[j] - pitch[i]) < .6:
+                    break
     # Median over 5 frames, computed on voiced neighbours only.
     smooth = track.copy()
     for i in np.flatnonzero(voiced):
@@ -137,32 +148,56 @@ def tuning_offset(pitch: np.ndarray) -> float:
     return float(np.arctan2(np.mean(np.sin(angle)), np.mean(np.cos(angle))) / (2 * np.pi))
 
 
-def segment_notes(times, pitch, step: float, minimum: float = .09) -> list[dict]:
-    """Group a cleaned pitch track into notes snapped to the song's own semitone grid."""
-    pitch = np.asarray([np.nan if p is None else p for p in pitch], dtype=np.float64)
-    offset = tuning_offset(pitch)
-    raw, current = [], []
+def segment_notes(times, pitch, step: float, minimum: float = .09, levels=None) -> list[dict]:
+    """Keep distinct attacks, tolerate one missing frame and require sustained pitch changes."""
+    values = np.asarray(pitch, dtype=float)
+    notes = []
+    current = []
+    hold = max(2, round(.08 / step))
+
     def close():
-        if current:
-            raw.append((times[current[0]], times[current[-1]] + step, float(np.median(pitch[current]))))
-            current.clear()
-    for i, value in enumerate(pitch):
-        if not np.isfinite(value):
-            if current and times[i] - times[current[-1]] > 2.5 * step:
-                close()
-            continue
-        if current and abs(value - np.median(pitch[current[-12:]])) > .7:
+        if not current:
+            return
+        start, end = times[current[0]], times[current[-1]] + step
+        if end - start >= minimum - 1e-8:
+            centre = float(np.median(values[current]))
+            midi = centre
+            notes.append(dict(start=round(start, 3), end=round(end, 3), midi=round(midi, 3)))
+        current.clear()
+
+    for i in np.flatnonzero(np.isfinite(values)):
+        if current and times[i] - times[current[-1]] > 2.5 * step:
             close()
+        if current and len(current) >= hold:
+            centre = np.median(values[current[-12:]])
+            delta = values[i] - centre
+            # A valley followed by a fresh attack separates syllables even at unison.
+            attack = False
+            if levels is not None and i >= hold and i + hold <= len(values):
+                valley = levels[i - 1]
+                attack = (valley < .32 * min(max(levels[i-hold:i]), max(levels[i:i+hold]))
+                          and levels[i] > 1.5 * valley)
+            if attack:
+                close()
+            elif abs(delta) >= .65:
+                # A smooth oscillation around one pitch is not a new semitone.
+                # A step has a sharp edge or settles on a sustained plateau.
+                edge = abs(values[i] - values[current[-1]])
+                future = values[i:i + 2 * hold]
+                if abs(delta) < 1.5 and edge < .55:
+                    if len(future) < 2 * hold or not np.all((future - centre) * np.sign(delta) > .54):
+                        current.append(i)
+                        continue
+                ahead = values[i:i + hold] - centre
+                if len(ahead) == hold and np.all(ahead * np.sign(delta) > .54):
+                    close()
         current.append(i)
     close()
-    notes = []
-    for start, end, value in raw:
-        midi = round(value - offset) + offset
-        if notes and abs(notes[-1]['midi'] - midi) < 1e-6 and start - notes[-1]['end'] < .07:
-            notes[-1]['end'] = round(end, 3)
-        else:
-            notes.append({'start': round(start, 3), 'end': round(end, 3), 'midi': round(midi, 3)})
-    return [note for note in notes if note['end'] - note['start'] >= minimum]
+    # Estimate tuning from note centres so vibrato extremes do not dominate.
+    offset = tuning_offset(np.array([note['midi'] for note in notes]))
+    for note in notes:
+        note['midi'] = round(round(note['midi'] - offset) + offset, 3)
+    return notes
 
 
 def extract_reference(audio: np.ndarray, sample_rate: int) -> dict:
@@ -171,17 +206,23 @@ def extract_reference(audio: np.ndarray, sample_rate: int) -> dict:
     divisor = math.gcd(sample_rate, 16000)
     mono = resample_poly(audio, 16000 // divisor, sample_rate // divisor)
     window, hop = 1024, 320
-    times, notes, confidence = [], [], []
+    times, notes, confidence, levels = [], [], [], []
+    # Short energy windows preserve syllable boundaries hidden by the 64 ms pitch window.
+    energy = np.pad(mono, (hop // 2, hop + hop // 2))
     padded = np.pad(mono, (window // 2, window // 2))
     for start in range(0, len(mono), hop):
         midi, certainty = detect_pitch(padded[start:start + window], 16000)
+        levels.append(float(np.sqrt(np.mean(energy[start:start + hop] ** 2))))
         times.append(round(start / 16000, 4))
         notes.append(midi)
         confidence.append(certainty)
-    track = _clean_track(np.asarray([np.nan if p is None else p for p in notes], dtype=np.float64))
+    gate = max(.003, np.percentile(levels, 95) * .025) if levels else .003
+    raw = np.asarray(notes, dtype=float)
+    raw[np.asarray(levels) < gate] = np.nan
+    track = _clean_track(raw)
     midi = [float(round(p, 3)) if np.isfinite(p) else None for p in track]
     return {'times': times, 'midi': midi, 'confidence': confidence,
-            'notes': segment_notes(times, midi, hop / 16000)}
+            'notes': segment_notes(times, midi, hop / 16000, levels=levels)}
 
 
 def note_at(notes: list[dict], starts: list[float], position: float) -> int | None:
